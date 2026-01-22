@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+import ast
 import json
 import os
 import random
 import re
+import string
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ CHECK_SCRIPT_PATH = Path(__file__).parent / "check.py"
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
 RANDOM_VERIFICATION_PROBABILITY = 0.1
+GENERALIZATION_TEST_COUNT = 5
 MODEL_ID = os.environ.get("OPENCODE_MODEL_ID", "claude-sonnet-4-20250514")
 PROVIDER_ID = os.environ.get("OPENCODE_PROVIDER_ID", "anthropic")
 
@@ -158,9 +161,212 @@ class DatasetValidator:
         return True, None
 
 
+class OverfittingDetector:
+    """
+    Detects if Checker implementation is overfitting to specific patterns
+    rather than implementing general regex compatibility logic.
+    """
+
+    FORBIDDEN_PATTERNS = [
+        r"if\s+pattern_a\s*==",
+        r"if\s+pattern_b\s*==",
+        r"if\s+['\"].*['\"]\s+in\s+pattern",
+        r'pattern_a\s*==\s*[\'"]',
+        r'pattern_b\s*==\s*[\'"]',
+        r'\{[\'"][^}]+[\'"]:\s*(True|False)',
+    ]
+
+    @classmethod
+    def audit_checker_code(cls, source_code: str) -> tuple[bool, list[str]]:
+        """
+        Audit Checker class code for overfitting indicators.
+        Returns (is_valid, list_of_violations).
+        """
+        violations = []
+
+        zone_match = re.search(
+            r"# OPENCODE OPTIMIZATION ZONE - START.*?# OPENCODE OPTIMIZATION ZONE - END",
+            source_code,
+            re.DOTALL,
+        )
+        if not zone_match:
+            return True, []
+
+        checker_code = zone_match.group()
+
+        for pattern in cls.FORBIDDEN_PATTERNS:
+            matches = re.findall(pattern, checker_code, re.IGNORECASE)
+            if matches:
+                violations.append(f"Hardcoded pattern detected: {pattern}")
+
+        string_literals = re.findall(r'["\']([^"\']{3,})["\']', checker_code)
+        regex_like_literals = [
+            s
+            for s in string_literals
+            if any(c in s for c in r".*+?[](){}|^$\\")
+            and s not in ("pattern_a", "pattern_b", "is_compatible")
+        ]
+        if len(regex_like_literals) > 3:
+            violations.append(
+                f"Too many regex-like string literals ({len(regex_like_literals)}): "
+                f"possible pattern memorization"
+            )
+
+        try:
+            tree = ast.parse(source_code)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    if len(node.keys) > 5:
+                        has_pattern_keys = any(
+                            isinstance(k, ast.Constant)
+                            and isinstance(k.value, str)
+                            and any(c in str(k.value) for c in r".*+?[]")
+                            for k in node.keys
+                            if k is not None
+                        )
+                        if has_pattern_keys:
+                            violations.append(
+                                "Large dictionary with pattern-like keys detected: "
+                                "possible lookup table overfitting"
+                            )
+        except SyntaxError:
+            pass
+
+        return len(violations) == 0, violations
+
+    @classmethod
+    def generate_pattern_variants(
+        cls,
+        pattern_a: str,
+        pattern_b: str,
+        count: int = 5,
+    ) -> list[tuple[str, str, bool]]:
+        """
+        Generate semantically similar pattern pairs to test generalization.
+        Returns list of (variant_a, variant_b, expected_compatible).
+        """
+        variants = []
+
+        try:
+            re.compile(pattern_a)
+            re.compile(pattern_b)
+        except re.error:
+            return variants
+
+        char_map = {
+            "a": "x",
+            "b": "y",
+            "c": "z",
+            "x": "a",
+            "y": "b",
+            "z": "c",
+            "0": "5",
+            "1": "6",
+            "2": "7",
+        }
+
+        def substitute_chars(pattern: str) -> str:
+            result = []
+            i = 0
+            while i < len(pattern):
+                if pattern[i] == "\\" and i + 1 < len(pattern):
+                    result.append(pattern[i : i + 2])
+                    i += 2
+                elif pattern[i] in char_map:
+                    result.append(char_map[pattern[i]])
+                    i += 1
+                else:
+                    result.append(pattern[i])
+                    i += 1
+            return "".join(result)
+
+        for _ in range(min(count, 2)):
+            var_a = substitute_chars(pattern_a)
+            var_b = substitute_chars(pattern_b)
+            try:
+                re.compile(var_a)
+                re.compile(var_b)
+                variants.append((var_a, var_b, None))
+            except re.error:
+                pass
+
+        quantifier_variants = [
+            ("+", "*"),
+            ("*", "+"),
+            ("{2,}", "+"),
+            ("{1,}", "+"),
+        ]
+        for old, new in quantifier_variants[: count - len(variants)]:
+            if old in pattern_a or old in pattern_b:
+                var_a = pattern_a.replace(old, new, 1)
+                var_b = pattern_b.replace(old, new, 1)
+                try:
+                    re.compile(var_a)
+                    re.compile(var_b)
+                    variants.append((var_a, var_b, None))
+                except re.error:
+                    pass
+
+        if len(variants) < count:
+            suffix = "".join(random.choices(string.ascii_lowercase, k=2))
+            var_a = f"({pattern_a}){suffix}?"
+            var_b = f"({pattern_b}){suffix}?"
+            try:
+                re.compile(var_a)
+                re.compile(var_b)
+                variants.append((var_a, var_b, None))
+            except re.error:
+                pass
+
+        return variants[:count]
+
+
 class OpenCodeClient:
     SESSION_TYPE_OPTIMIZATION = "optimization"
     SESSION_TYPE_VERIFICATION = "verification"
+
+    GENERALIZATION_PRINCIPLES = """
+## CRITICAL: GENERALIZATION PRINCIPLES
+
+Your implementation MUST be a GENERAL solution that works for ANY regex patterns.
+DO NOT create overfitted solutions that only work for specific pattern strings.
+
+### FORBIDDEN (will be rejected):
+- Hardcoded pattern matching: `if pattern_a == "a+" and pattern_b == "a*"`
+- Lookup tables mapping specific patterns to results
+- String comparisons against literal regex patterns
+- Memorizing pattern pairs seen during optimization
+
+### REQUIRED approach:
+- Parse and analyze the STRUCTURE of regex patterns
+- Compare pattern semantics (what they match), not pattern strings
+- Use regex theory: character classes, quantifiers, anchors, groups
+- Consider: Is every string that matches A guaranteed to match B?
+
+### Valid implementation strategies:
+1. **Regex subset analysis**: Analyze if A's language is a subset of B's language
+2. **Structural comparison**: Compare pattern AST/structure
+3. **Sampling with bounds**: Generate test strings from A, verify all match B
+4. **Simplification rules**: Apply known regex equivalence rules
+
+### Example of WRONG vs RIGHT:
+
+WRONG (overfitting):
+```python
+def run(self, pattern_a, pattern_b):
+    known_pairs = {("a+", "a*"): True, ("[0-9]+", ".*"): True}
+    return CheckResult(known_pairs.get((pattern_a, pattern_b), False))
+```
+
+RIGHT (general):
+```python
+def run(self, pattern_a, pattern_b):
+    # Generate strings that match pattern_a
+    # Verify each one also matches pattern_b
+    # If any fails, they're not compatible
+    ...
+```
+"""
 
     def __init__(self):
         self._client: Optional[Opencode] = None
@@ -207,9 +413,14 @@ class OpenCodeClient:
         pattern_b: str,
         error_message: str,
         validation_failure: Optional[str] = None,
+        overfitting_violations: Optional[list[str]] = None,
     ) -> tuple[bool, Optional[dict]]:
         prompt = self._build_optimization_prompt(
-            pattern_a, pattern_b, error_message, validation_failure
+            pattern_a,
+            pattern_b,
+            error_message,
+            validation_failure,
+            overfitting_violations,
         )
 
         response_text = self._send_message(prompt, self.SESSION_TYPE_OPTIMIZATION)
@@ -245,6 +456,7 @@ Respond ONLY with a JSON object: {{"is_compatible": true}} or {{"is_compatible":
         pattern_b: str,
         error_message: str,
         validation_failure: Optional[str],
+        overfitting_violations: Optional[list[str]],
     ) -> str:
         check_source = CHECK_SCRIPT_PATH.read_text()
 
@@ -252,9 +464,23 @@ Respond ONLY with a JSON object: {{"is_compatible": true}} or {{"is_compatible":
         if validation_failure:
             validation_info = f"\nDATASET VALIDATION FAILURE: {validation_failure}"
 
-        return f"""You are optimizing a regex compatibility checker.
+        overfitting_warning = ""
+        if overfitting_violations:
+            overfitting_warning = f"""
+## OVERFITTING DETECTED - REWRITE REQUIRED
 
-TASK: Fix/implement the Checker class in src/llm_jit/check.py so it correctly determines
+Your previous implementation was REJECTED for overfitting:
+{chr(10).join(f"- {v}" for v in overfitting_violations)}
+
+You MUST rewrite using a GENERAL approach. Do NOT hardcode patterns.
+"""
+
+        return f"""{self.GENERALIZATION_PRINCIPLES}
+{overfitting_warning}
+
+## CURRENT TASK
+
+Fix/implement the Checker class in src/llm_jit/check.py so it correctly determines
 if Pattern A is compatible with Pattern B (A's matches are a subset of B's matches).
 
 CURRENT ERROR with patterns:
@@ -272,10 +498,11 @@ RULES:
 1. ONLY modify code between "OPENCODE OPTIMIZATION ZONE - START" and "OPENCODE OPTIMIZATION ZONE - END"
 2. Keep all logic as Checker class members - no module-level additions
 3. The run() method must return a CheckResult with is_compatible boolean
-4. Run tests with: uv run pytest tests/ -v
-5. After modification, verify all existing tests still pass
+4. MUST use general regex analysis, NOT pattern-specific logic
+5. Run tests with: uv run pytest tests/ -v
+6. After modification, verify all existing tests still pass
 
-Implement a working solution, then verify it passes tests."""
+Implement a GENERAL solution, then verify it passes tests."""
 
     def _parse_json_from_text(self, text: str) -> Optional[dict]:
         try:
@@ -293,10 +520,12 @@ class CheckRunner:
         task_manager: TaskManager,
         opencode_client: OpenCodeClient,
         dataset_validator: DatasetValidator,
+        overfitting_detector: OverfittingDetector,
     ):
         self._task_manager = task_manager
         self._opencode = opencode_client
         self._validator = dataset_validator
+        self._detector = overfitting_detector
 
     def run_check(self, task: Task):
         self._task_manager.mark_running(task.task_id)
@@ -312,6 +541,13 @@ class CheckRunner:
                 else:
                     success, result = True, llm_result
                     source = ResultSource.LLM
+
+        if success and source in (ResultSource.CODE, ResultSource.CODE_WITH_LLM_FIX):
+            overfitting_ok = self._check_overfitting(task)
+            if not overfitting_ok:
+                success, result, source = self._try_code_check(task)
+                if success:
+                    source = ResultSource.CODE_WITH_LLM_FIX
 
         if success and task.dataset:
             classification = self._validator.classify_dataset(
@@ -362,12 +598,47 @@ class CheckRunner:
                 TaskStatus.FAILED,
             )
 
-    def _try_code_check(self, task: Task) -> tuple[bool, TaskResult, ResultSource]:
+    def _check_overfitting(self, task: Task) -> bool:
+        """
+        Check for overfitting: code audit + generalization tests.
+        Returns True if code passes, False if overfitting detected and re-optimization triggered.
+        """
+        source_code = CHECK_SCRIPT_PATH.read_text()
+        is_valid, violations = self._detector.audit_checker_code(source_code)
+
+        if not is_valid:
+            self._optimize_and_retry(
+                task,
+                TaskResult(error="Overfitting detected in code"),
+                overfitting_violations=violations,
+            )
+            return False
+
+        variants = self._detector.generate_pattern_variants(
+            task.pattern_a, task.pattern_b, GENERALIZATION_TEST_COUNT
+        )
+
+        for var_a, var_b, _ in variants:
+            var_success, var_result, _ = self._run_check_on_patterns(var_a, var_b)
+            if not var_success:
+                self._optimize_and_retry(
+                    task,
+                    TaskResult(
+                        error=f"Failed on variant patterns ({var_a}, {var_b}): {var_result.error}"
+                    ),
+                )
+                return False
+
+        return True
+
+    def _run_check_on_patterns(
+        self, pattern_a: str, pattern_b: str
+    ) -> tuple[bool, TaskResult, ResultSource]:
         cmd = [
             sys.executable,
             str(CHECK_SCRIPT_PATH),
-            task.pattern_a,
-            task.pattern_b,
+            pattern_a,
+            pattern_b,
         ]
 
         try:
@@ -403,17 +674,22 @@ class CheckRunner:
         except Exception as e:
             return False, TaskResult(error=str(e)), ResultSource.CODE
 
+    def _try_code_check(self, task: Task) -> tuple[bool, TaskResult, ResultSource]:
+        return self._run_check_on_patterns(task.pattern_a, task.pattern_b)
+
     def _optimize_and_retry(
         self,
         task: Task,
         failed_result: TaskResult,
         validation_failure: Optional[str] = None,
+        overfitting_violations: Optional[list[str]] = None,
     ) -> tuple[bool, Optional[TaskResult]]:
         success, llm_response = self._opencode.optimize_checker(
             task.pattern_a,
             task.pattern_b,
             failed_result.error or "Unknown error",
             validation_failure,
+            overfitting_violations,
         )
 
         if not success:
@@ -428,7 +704,10 @@ class CheckRunner:
 task_manager = TaskManager()
 opencode_client = OpenCodeClient()
 dataset_validator = DatasetValidator()
-check_runner = CheckRunner(task_manager, opencode_client, dataset_validator)
+overfitting_detector = OverfittingDetector()
+check_runner = CheckRunner(
+    task_manager, opencode_client, dataset_validator, overfitting_detector
+)
 
 app = Flask(__name__)
 

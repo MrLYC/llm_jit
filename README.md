@@ -89,6 +89,24 @@ OpenCode uses separate sessions for different purposes:
 
 Even when code execution succeeds, 10% of requests trigger LLM verification to catch implementation bugs. If the LLM disagrees with the code result, it triggers re-optimization.
 
+### Anti-Overfitting Protection
+
+The system prevents the LLM from generating pattern-specific (overfitted) implementations:
+
+1. **Code Audit**: After successful code execution, the `OverfittingDetector` scans the generated code for:
+   - Hardcoded pattern comparisons (`if pattern_a == "a+"`)
+   - Lookup tables mapping specific patterns to results
+   - Excessive regex string literals (pattern memorization)
+
+2. **Generalization Testing**: Generates semantically similar pattern variants and verifies the code handles them correctly:
+   - Character substitutions (`a+` → `x+`)
+   - Quantifier variations (`+` → `*`, `{2,}` → `+`)
+   - Pattern wrapping with optional suffixes
+
+3. **Prompt Engineering**: The optimization prompt includes explicit `GENERALIZATION_PRINCIPLES` that instruct OpenCode to implement general regex analysis algorithms, not pattern-specific logic.
+
+If overfitting is detected, the code is rejected and re-optimization is triggered with detailed violation feedback.
+
 ## Installation
 
 ```bash
@@ -282,7 +300,15 @@ make clean
    - OpenCode (verification session) independently analyzes compatibility
    - If LLM disagrees with code result → re-optimize
 
-5. **Test Accumulation**:
+5. **Anti-Overfitting Check** (after successful code runs):
+   - Audit code for hardcoded patterns, lookup tables, memorization
+   - Test with generated pattern variants (character substitution, quantifier changes)
+   - If overfitting detected → reject and re-optimize with violation details
+
+6. **Test Accumulation**:
+   - Failed patterns become unit tests in `tests/`
+   - Each optimization must pass all existing tests
+   - Prevents regression
    - Failed patterns become unit tests in `tests/`
    - Each optimization must pass all existing tests
    - Prevents regression
