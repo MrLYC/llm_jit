@@ -8,6 +8,7 @@ dependencies = [
     "flask>=3.1.2",
     "opencode-ai>=0.1.0a36",
     "pytest>=9.0.2",
+    "greenery>=4.0.0",
 ]
 
 [project.scripts]

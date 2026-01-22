@@ -21,8 +21,44 @@ CHECK_SCRIPT_PATH = Path(__file__).parent / "check.py"
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
 GENERALIZATION_TEST_COUNT = 5
-MODEL_ID = os.environ.get("OPENCODE_MODEL_ID", "claude-sonnet-4-20250514")
-PROVIDER_ID = os.environ.get("OPENCODE_PROVIDER_ID", "anthropic")
+MODEL_ID = os.environ.get("OPENCODE_MODEL_ID", "opencode/glm-4.7-free")
+PROVIDER_ID = os.environ.get("OPENCODE_PROVIDER_ID", "opencode")
+OPENCODE_BASE_URL = os.environ.get("OPENCODE_BASE_URL", "http://localhost:4096")
+
+
+class LogCapture:
+    """Context manager to capture print statements and save to task logs."""
+
+    def __init__(self, task_manager: "TaskManager", task_id: str):
+        self._task_manager = task_manager
+        self._task_id = task_id
+        self._original_print = print
+
+    def _print_capture(self, *args, **kwargs):
+        """Custom print that captures logs to task."""
+        message = " ".join(str(arg) for arg in args)
+        timestamp = self._timestamp()
+        log_entry = {"timestamp": timestamp, "message": message}
+        self._task_manager.append_log(self._task_id, log_entry)
+        self._original_print(*args, **kwargs)
+
+    @staticmethod
+    def _timestamp() -> str:
+        """Get current timestamp in ISO format."""
+        from datetime import datetime
+
+        return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+    def __enter__(self):
+        import builtins
+
+        builtins.print = self._print_capture
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        import builtins
+
+        builtins.print = self._original_print
 
 
 class TaskStatus(Enum):
@@ -62,6 +98,7 @@ class Task:
     dataset: Optional[list[str]] = None
     status: TaskStatus = TaskStatus.PENDING
     result: TaskResult = field(default_factory=TaskResult)
+    logs: list[dict] = field(default_factory=list)
 
 
 class TaskManager:
@@ -69,6 +106,11 @@ class TaskManager:
         self._lock = threading.Lock()
         self._current_task: Optional[Task] = None
         self._completed_tasks: dict[str, Task] = {}
+
+    def get_running_task(self) -> Optional[Task]:
+        """Return the currently running task, or None if no task is running."""
+        with self._lock:
+            return self._current_task
 
     def try_create_task(
         self,
@@ -100,6 +142,14 @@ class TaskManager:
         with self._lock:
             if self._current_task and self._current_task.task_id == task_id:
                 self._current_task.status = TaskStatus.RUNNING
+
+    def append_log(self, task_id: str, log_entry: dict):
+        """Append log entry to task logs."""
+        with self._lock:
+            if self._current_task and self._current_task.task_id == task_id:
+                self._current_task.logs.append(log_entry)
+            elif task_id in self._completed_tasks:
+                self._completed_tasks[task_id].logs.append(log_entry)
 
     def complete_task(self, task_id: str, result: TaskResult, status: TaskStatus):
         with self._lock:
@@ -335,26 +385,60 @@ DO NOT create overfitted solutions that only work for specific patterns.
 - String comparisons against literal regex patterns
 - Memorizing pattern pairs from optimization history
 
+### RECOMMENDED APPROACH: USE GREENERY FOR FORMAL REGEX ANALYSIS
+
+**Greenery Library** is a powerful tool that converts regex patterns to Finite State Machines (FSMs) and provides formal set operations:
+
+```python
+from greenery import parse
+
+# Parse regex patterns
+p1 = parse("abc...")
+p2 = parse("...def")
+
+# Convert to FSM
+fsm1 = p1.to_fsm()
+fsm2 = p2.to_fsm()
+
+# Subset check using intersection
+intersection = p1 & p2
+is_subset = intersection.equivalent(p1)  # A ⊆ B iff A ∩ B = A
+
+# Alternative: using difference
+diff = p1 - p2
+is_subset = diff.empty()  # A ⊆ B iff A - B = ∅
+
+# Equivalence test
+is_equivalent = (p1 - p2).empty() and (p2 - p1).empty()
+```
+
 ### CODE QUALITY REQUIREMENTS:
 
-1. **Abstraction First**:
+1. **Use Greenery for Formal Analysis**:
+   - Parse patterns using `greenery.parse()` to get FSM representation
+   - Use set operations: `&` (intersection), `|` (union), `-` (difference)
+   - Check subset: `(p1 & p2).equivalent(p1)` or `(p1 - p2).empty()`
+   - Test equivalence: `(p1 - p2).empty() and (p2 - p1).empty()`
+   - Simplify patterns using `pattern.reduce()` when beneficial
+
+2. **Abstraction First**:
    - Decompose complex logic into focused helper methods
    - Each method: ONE clear responsibility
    - Extract repeated patterns into reusable functions
    - Hide implementation details behind clean interfaces
 
-2. **Modularity & Reusability**:
+3. **Modularity & Reusability**:
    - No copy-paste code - use helper methods instead
    - Create pure functions when possible (avoid hidden state)
    - Use appropriate data structures (sets, dicts for O(1) lookups)
 
-3. **Clear, Self-Documenting Code**:
+4. **Clear, Self-Documenting Code**:
    - Descriptive method names (_generate_samples, _parse_structure)
    - Minimal, focused docstrings explaining WHY not just WHAT
    - Comment only complex logic (regex parsing, edge cases)
    - Let code structure guide the reader
 
-4. **Optimization Awareness**:
+5. **Optimization Awareness**:
    - Prefer O(n) over O(2^n) where possible
    - Cache expensive operations (compile regex once)
    - Use efficient data structures (set for deduplication)
@@ -362,26 +446,38 @@ DO NOT create overfitted solutions that only work for specific patterns.
 
 ### REQUIRED Implementation Strategy:
 
-1. **Pattern Structure Analysis**:
-   - Parse regex grammar (character classes, quantifiers, anchors)
-   - Build abstract representation of pattern language
-   - Use this for efficient comparison before expensive sampling
+1. **Pattern Structure Analysis with Greenery**:
+   - Use `greenery.parse()` to convert regex patterns to FSM
+   - Leverage FSM representation for efficient comparison
+   - Apply formal set operations (intersection, union, difference)
+   - Use equivalence checking when appropriate
 
 2. **Algorithmic Subset Testing**:
-   - If possible, use formal subset tests (e.g., special cases)
+   - Use Greenery's formal subset check: `(p1 & p2).equivalent(p1)`
+   - Alternative check using difference: `(p1 - p2).empty()`
    - Fallback: sampling-based verification with clear bounds
    - Early exit on first counterexample found
 
 3. **Recommended Implementation Structure**:
 
 ```python
+from greenery import parse
+
 class Checker:
     # High-level orchestration - delegates to focused helpers
     def run(self, pattern_a: str, pattern_b: str) -> CheckResult:
-        # 1. Validate patterns are well-formed
-        # 2. Analyze pattern structures efficiently
-        # 3. Test subset relation with clear algorithm
+        # 1. Parse patterns to FSM using Greenery
+        # 2. Use formal set operations for subset check
+        # 3. Fallback to sampling if formal methods fail
         # 4. Return result early on counterexample
+        pass
+
+    def _check_subset_greenery(self, p1, p2) -> bool:
+        # Use Greenery intersection: p1 ⊆ p2 iff (p1 & p2) ≡ p1
+        pass
+
+    def _check_subset_difference(self, p1, p2) -> bool:
+        # Use Greenery difference: p1 ⊆ p2 iff (p1 - p2) = ∅
         pass
 
     def _parse_pattern(self, pattern: str) -> PatternInfo:
@@ -394,7 +490,7 @@ class Checker:
         # Use pattern-specific constraints for efficiency
         pass
 
-    def _test_subset(self, samples: list[str], pattern_b: str) -> bool:
+    def _test_subset_sampling(self, samples: list[str], pattern_b: str) -> bool:
         # Clear, simple loop - return False on first failure
         pass
 ```
@@ -409,23 +505,27 @@ def run(self, pattern_a, pattern_b):
     return CheckResult(is_compatible=False)
 ```
 
-**RIGHT (abstract, general)**:
+**RIGHT (abstract, general with Greenery)**:
 ```python
+from greenery import parse
+
 def run(self, pattern_a, pattern_b: str) -> CheckResult:
-    # Parse structure once - O(len(pattern))
-    structure_a = self._parse_pattern(pattern_a)
-    structure_b = self._parse_pattern(pattern_b)
+    # Use Greenery for formal FSM-based subset checking
+    p1 = parse(pattern_a)
+    p2 = parse(pattern_b)
     
-    # Efficient comparison using structure
-    if not self._is_subset_by_structure(structure_a, structure_b):
-        return CheckResult(is_compatible=False)
+    # Method 1: Intersection check
+    intersection = p1 & p2
+    if intersection.equivalent(p1):
+        return CheckResult(is_compatible=True)
     
-    # Sampling with early exit
-    for sample in self._sample_language(pattern_a, 100):
-        if not pattern_b.fullmatch(sample):
-            return CheckResult(is_compatible=False)
+    # Method 2: Difference check
+    diff = p1 - p2
+    if diff.empty():
+        return CheckResult(is_compatible=True)
     
-    return CheckResult(is_compatible=True)
+    # Fallback to sampling for complex patterns
+    return CheckResult(is_compatible=False)
 ```
 
 Remember: Better to have 5 focused methods than 1 monolithic 200-line function.
@@ -438,14 +538,16 @@ Remember: Better to have 5 focused methods than 1 monolithic 200-line function.
 
     def _get_client(self) -> Opencode:
         if self._client is None:
-            self._client = Opencode(max_retries=2, timeout=300.0)
+            self._client = Opencode(
+                max_retries=2, timeout=300.0, base_url=OPENCODE_BASE_URL
+            )
         return self._client
 
     def _get_or_create_session(self, session_type: str) -> str:
         with self._lock:
             if session_type not in self._sessions:
                 client = self._get_client()
-                session = client.session.create()
+                session = client.session.create(extra_body={})
                 self._sessions[session_type] = session.id
             return self._sessions[session_type]
 
@@ -717,51 +819,6 @@ Remember: Better to have 5 well-abstracted methods than 1 giant method.
 """
 
         return check_prompt
-        check_source = CHECK_SCRIPT_PATH.read_text()
-
-        validation_info = ""
-        if validation_failure:
-            validation_info = f"\nDATASET VALIDATION FAILURE: {validation_failure}"
-
-        overfitting_warning = ""
-        if overfitting_violations:
-            overfitting_warning = f"""
-## OVERFITTING DETECTED - REWRITE REQUIRED
-
-Your previous implementation was REJECTED for overfitting:
-{chr(10).join(f"- {v}" for v in overfitting_violations)}
-
-You MUST rewrite using a GENERAL approach. Do NOT hardcode patterns.
-"""
-
-        return f"""{self.GENERALIZATION_PRINCIPLES}
-{overfitting_warning}
-
-## CURRENT TASK
-
-Fix/implement the Checker class in src/llm_jit/check.py so it correctly determines
-if Pattern A is compatible with Pattern B (A's matches are a subset of B's matches).
-
-CURRENT ERROR with patterns:
-Pattern A: {pattern_a}
-Pattern B: {pattern_b}
-Error: {error_message}
-{validation_info}
-
-CURRENT SOURCE CODE:
-```python
-{check_source}
-```
-
-RULES:
-1. ONLY modify code between "OPENCODE OPTIMIZATION ZONE - START" and "OPENCODE OPTIMIZATION ZONE - END"
-2. Keep all logic as Checker class members - no module-level additions
-3. The run() method must return a CheckResult with is_compatible boolean
-4. MUST use general regex analysis, NOT pattern-specific logic
-5. Run tests with: uv run pytest tests/ -v
-6. After modification, verify all existing tests still pass
-
-Implement a GENERAL solution, then verify it passes tests."""
 
     def _parse_json_from_text(self, text: str) -> Optional[dict]:
         try:
@@ -787,115 +844,109 @@ class CheckRunner:
         self._detector = overfitting_detector
 
     def run_check(self, task: Task):
-        """
-        Execute the complete check workflow for a task.
-
-        This is the main entry point for checking pattern compatibility.
-        Orchestrates the following steps:
-        1. Mark task as running
-        2. Try code execution
-        3. If code fails, trigger OpenCode optimization
-        4. Check for overfitting (if code succeeds)
-        5. Validate with dataset (if provided)
-        6. Random LLM verification (10% of successful code runs)
-        7. Complete task (success or failure)
-
-        Args:
-            task: Task containing pattern_a, pattern_b, and optional dataset
-
-        Logs:
-            Prints comprehensive progress information for each stage
-        """
-        print(
-            f"[Task {task.task_id}] Starting check: {task.pattern_a} ⊆ {task.pattern_b}"
-        )
-        if task.dataset:
+        """Execute the complete check workflow for a task."""
+        with LogCapture(self._task_manager, task.task_id):
             print(
-                f"[Task {task.task_id}] Dataset provided with {len(task.dataset)} items"
+                f"[Task {task.task_id}] Starting check: {task.pattern_a} ⊆ {task.pattern_b}"
             )
-
-        self._task_manager.mark_running(task.task_id)
-        print(f"[Task {task.task_id}] Status: running")
-
-        success, result, source = self._try_code_check(task)
-
-        if not success:
-            print(
-                f"[Task {task.task_id}] Initial check failed, triggering optimization..."
-            )
-            optimized, llm_result = self._optimize_and_retry(task, result)
-            if optimized:
-                print(f"[Task {task.task_id}] Retrying with optimized code...")
-                success, result, _ = self._try_code_check(task)
-                if success:
-                    print(f"[Task {task.task_id}] Optimized code check succeeded")
-                    source = ResultSource.CODE_WITH_LLM_FIX
-                else:
-                    print(
-                        f"[Task {task.task_id}] Using direct LLM result: {llm_result.is_compatible}"
-                    )
-                    success, result = True, llm_result
-                    source = ResultSource.LLM
-
-        if success and source in (ResultSource.CODE, ResultSource.CODE_WITH_LLM_FIX):
-            print(f"[Task {task.task_id}] Checking for overfitting...")
-            overfitting_ok = self._check_overfitting(task)
-            if not overfitting_ok:
-                print(f"[Task {task.task_id}] Overfitting detected, re-optimizing...")
-                success, result, source = self._try_code_check(task)
-                if success:
-                    print(f"[Task {task.task_id}] Re-optimized code check succeeded")
-                    source = ResultSource.CODE_WITH_LLM_FIX
-            else:
-                print(f"[Task {task.task_id}] Overfitting check passed")
-
-        if success and task.dataset:
-            print(f"[Task {task.task_id}] Validating with dataset...")
-            classification = self._validator.classify_dataset(
-                task.pattern_a, task.pattern_b, task.dataset
-            )
-            result.dataset_classification = classification
-            print(f"[Task {task.task_id}] Dataset classification:")
-            print(f"  - matches_a_only: {len(classification.matches_a)}")
-            print(f"  - matches_b_only: {len(classification.matches_b)}")
-            print(f"  - matches_both: {len(classification.matches_both)}")
-            print(f"  - matches_neither: {len(classification.matches_neither)}")
-
-            valid, failure_reason = self._validator.validate_compatibility(
-                result.is_compatible, classification
-            )
-            if not valid:
+            if task.dataset:
                 print(
-                    f"[Task {task.task_id}] Dataset validation FAILED: {failure_reason}"
+                    f"[Task {task.task_id}] Dataset provided with {len(task.dataset)} items"
                 )
-                self._optimize_and_retry(
-                    task,
-                    TaskResult(error=failure_reason),
-                    validation_failure=failure_reason,
-                )
-                success, result, source = self._try_code_check(task)
-                if success:
-                    source = ResultSource.CODE_WITH_LLM_FIX
-                    result.dataset_classification = self._validator.classify_dataset(
-                        task.pattern_a, task.pattern_b, task.dataset
-                    )
 
-        if success:
-            result.source = source
-            self._task_manager.complete_task(task.task_id, result, TaskStatus.COMPLETED)
-            print(
-                f"[Task {task.task_id}] COMPLETED with result: {result.is_compatible}"
-            )
-            print(f"[Task {task.task_id}] Result source: {source.value}")
-        else:
-            self._task_manager.complete_task(
-                task.task_id,
-                TaskResult(error=str(result.error) if result else "Unknown error"),
-                TaskStatus.FAILED,
-            )
-            print(
-                f"[Task {task.task_id}] FAILED with error: {result.error if result else 'Unknown error'}"
-            )
+            self._task_manager.mark_running(task.task_id)
+            print(f"[Task {task.task_id}] Status: running")
+
+            success, result, source = self._try_code_check(task)
+
+            if not success:
+                print(
+                    f"[Task {task.task_id}] Initial check failed, triggering optimization..."
+                )
+                optimized, llm_result = self._optimize_and_retry(task, result)
+                if optimized:
+                    print(f"[Task {task.task_id}] Retrying with optimized code...")
+                    success, result, _ = self._try_code_check(task)
+                    if success:
+                        print(f"[Task {task.task_id}] Optimized code check succeeded")
+                        source = ResultSource.CODE_WITH_LLM_FIX
+                    else:
+                        print(
+                            f"[Task {task.task_id}] Using direct LLM result: {llm_result.is_compatible}"
+                        )
+                        success, result = True, llm_result
+                        source = ResultSource.LLM
+
+            if success and source in (
+                ResultSource.CODE,
+                ResultSource.CODE_WITH_LLM_FIX,
+            ):
+                print(f"[Task {task.task_id}] Checking for overfitting...")
+                overfitting_ok = self._check_overfitting(task)
+                if not overfitting_ok:
+                    print(
+                        f"[Task {task.task_id}] Overfitting detected, re-optimizing..."
+                    )
+                    success, result, source = self._try_code_check(task)
+                    if success:
+                        print(
+                            f"[Task {task.task_id}] Re-optimized code check succeeded"
+                        )
+                        source = ResultSource.CODE_WITH_LLM_FIX
+                else:
+                    print(f"[Task {task.task_id}] Overfitting check passed")
+
+            if success and task.dataset:
+                print(f"[Task {task.task_id}] Validating with dataset...")
+                classification = self._validator.classify_dataset(
+                    task.pattern_a, task.pattern_b, task.dataset
+                )
+                result.dataset_classification = classification
+                print(f"[Task {task.task_id}] Dataset classification:")
+                print(f"  - matches_a_only: {len(classification.matches_a)}")
+                print(f"  - matches_b_only: {len(classification.matches_b)}")
+                print(f"  - matches_both: {len(classification.matches_both)}")
+                print(f"  - matches_neither: {len(classification.matches_neither)}")
+
+                valid, failure_reason = self._validator.validate_compatibility(
+                    result.is_compatible, classification
+                )
+                if not valid:
+                    print(
+                        f"[Task {task.task_id}] Dataset validation FAILED: {failure_reason}"
+                    )
+                    self._optimize_and_retry(
+                        task,
+                        TaskResult(error=failure_reason),
+                        validation_failure=failure_reason,
+                    )
+                    success, result, source = self._try_code_check(task)
+                    if success:
+                        source = ResultSource.CODE_WITH_LLM_FIX
+                        result.dataset_classification = (
+                            self._validator.classify_dataset(
+                                task.pattern_a, task.pattern_b, task.dataset
+                            )
+                        )
+
+            if success:
+                result.source = source
+                self._task_manager.complete_task(
+                    task.task_id, result, TaskStatus.COMPLETED
+                )
+                print(
+                    f"[Task {task.task_id}] COMPLETED with result: {result.is_compatible}"
+                )
+                print(f"[Task {task.task_id}] Result source: {source.value}")
+            else:
+                self._task_manager.complete_task(
+                    task.task_id,
+                    TaskResult(error=str(result.error) if result else "Unknown error"),
+                    TaskStatus.FAILED,
+                )
+                print(
+                    f"[Task {task.task_id}] FAILED with error: {result.error if result else 'Unknown error'}"
+                )
 
     def _check_overfitting(self, task: Task) -> bool:
         """
@@ -1101,6 +1152,17 @@ def create_check_task():
     if dataset is not None and not isinstance(dataset, list):
         return jsonify({"error": "dataset must be a list of strings"}), 400
 
+    running_task = task_manager.get_running_task()
+    if running_task:
+        return jsonify(
+            {
+                "error": "A task is already running",
+                "running_task_id": running_task.task_id,
+                "pattern_a": running_task.pattern_a,
+                "pattern_b": running_task.pattern_b,
+            }
+        ), 409
+
     task, error = task_manager.try_create_task(pattern_a, pattern_b, dataset)
 
     if error:
@@ -1154,14 +1216,441 @@ def get_check_result(task_id: str):
 def get_source():
     try:
         source_code = CHECK_SCRIPT_PATH.read_text()
-        return jsonify(
-            {
-                "source": source_code,
-                "path": str(CHECK_SCRIPT_PATH),
-            }
-        )
+        return source_code, 200, {"Content-Type": "text/plain; charset=utf-8"}
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return str(e), 500, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+@app.route("/logs/<task_id>", methods=["GET"])
+def get_task_logs(task_id: str):
+    task = task_manager.get_task(task_id)
+
+    if not task:
+        return jsonify({"error": "Task not found"}), 404
+
+    return jsonify(
+        {
+            "task_id": task.task_id,
+            "logs": task.logs,
+        }
+    )
+
+
+@app.route("/", methods=["GET"])
+def debug_page():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLM-JIT Debug Interface</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: #1a1a2e;
+            color: #e0e0e0;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        .header {
+            background: #16213e;
+            padding: 1rem 2rem;
+            border-bottom: 1px solid #0f3460;
+        }
+        .header h1 { font-size: 1.5rem; color: #e94560; }
+        .main {
+            flex: 1;
+            display: flex;
+            height: calc(100vh - 60px);
+        }
+        .left-panel, .right-panel {
+            flex: 1;
+            padding: 1.5rem;
+            overflow: auto;
+        }
+        .left-panel {
+            border-right: 1px solid #0f3460;
+            max-width: 50%;
+        }
+        .form-group {
+            margin-bottom: 1.5rem;
+        }
+        .form-group label {
+            display: block;
+            margin-bottom: 0.5rem;
+            color: #e94560;
+            font-weight: 500;
+        }
+        .form-group input, .form-group textarea {
+            width: 100%;
+            padding: 0.75rem;
+            background: #16213e;
+            border: 1px solid #0f3460;
+            border-radius: 4px;
+            color: #e0e0e0;
+            font-family: "Monaco", "Menlo", "Ubuntu Mono", monospace;
+        }
+        .form-group input:focus, .form-group textarea:focus {
+            outline: none;
+            border-color: #e94560;
+        }
+        .form-group textarea {
+            min-height: 120px;
+            resize: vertical;
+        }
+        .button-group {
+            display: flex;
+            gap: 1rem;
+            margin-bottom: 1.5rem;
+        }
+        button {
+            flex: 1;
+            padding: 0.75rem 1.5rem;
+            background: #e94560;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 1rem;
+            font-weight: 600;
+        }
+        button:hover { background: #ff6b81; }
+        button:disabled { background: #666; cursor: not-allowed; }
+        .refresh-btn { background: #0f3460; }
+        .refresh-btn:hover { background: #1a5c9e; }
+        .result-box {
+            background: #16213e;
+            border: 1px solid #0f3460;
+            border-radius: 4px;
+            padding: 1rem;
+            margin-bottom: 1.5rem;
+        }
+        .result-box h3 { color: #e94560; margin-bottom: 1rem; }
+        .result-item {
+            margin-bottom: 0.75rem;
+            padding: 0.5rem;
+            background: #0f3460;
+            border-radius: 4px;
+        }
+        .result-item strong { color: #e94560; }
+        .code-viewer {
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 4px;
+            padding: 1rem;
+            overflow: auto;
+        }
+        .code-viewer h3 { color: #e94560; margin-bottom: 1rem; }
+        .code-viewer pre {
+            font-family: "Monaco", "Menlo", "Ubuntu Mono", monospace;
+            font-size: 0.85rem;
+            line-height: 1.5;
+            white-space: pre;
+            color: #c9d1d9;
+        }
+        .status-pending { color: #f59e0b; }
+        .status-running { color: #3b82f6; }
+        .status-completed { color: #10b981; }
+        .status-failed { color: #ef4444; }
+        .logs-container {
+            background: #16213e;
+            border: 1px solid #0f3460;
+            border-radius: 4px;
+            padding: 1rem;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .logs-container h3 { color: #e94560; margin-bottom: 1rem; }
+        .log-entry {
+            padding: 0.25rem 0;
+            font-family: "Monaco", "Menlo", "Ubuntu Mono", monospace;
+            font-size: 0.85rem;
+            color: #c9d1d9;
+            border-bottom: 1px solid #0f3460;
+        }
+        .log-entry:last-child { border-bottom: none; }
+        .log-timestamp { color: #8b949e; margin-right: 0.5rem; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🔧 LLM-JIT Debug Interface</h1>
+    </div>
+    <div class="main">
+        <div class="left-panel">
+            <div class="form-group">
+                <label for="pattern_a">Pattern A (Subset)</label>
+                <input type="text" id="pattern_a" placeholder="e.g., a+" />
+            </div>
+            <div class="form-group">
+                <label for="pattern_b">Pattern B (Superset)</label>
+                <input type="text" id="pattern_b" placeholder="e.g., a*" />
+            </div>
+            <div class="form-group">
+                <label for="dataset">Dataset (Optional, one string per line)</label>
+                <textarea id="dataset" placeholder="Enter test strings, one per line..."></textarea>
+            </div>
+            <div class="button-group">
+                <button id="submit-btn" onclick="submitCheck()">Submit Check</button>
+                <button id="refresh-btn" class="refresh-btn" onclick="refreshResult()">Refresh Result</button>
+            </div>
+            <div class="result-box" id="result-box" style="display: none;">
+                <h3>Result</h3>
+                <div class="result-item">
+                    <strong>Task ID:</strong> <span id="task-id">-</span>
+                </div>
+                <div class="result-item">
+                    <strong>Status:</strong> <span id="task-status">-</span>
+                </div>
+                <div class="result-item" id="compatible-item" style="display: none;">
+                    <strong>Compatible:</strong> <span id="is-compatible">-</span>
+                </div>
+                <div class="result-item" id="source-item" style="display: none;">
+                    <strong>Result Source:</strong> <span id="result-source">-</span>
+                </div>
+                <div class="result-item" id="error-item" style="display: none;">
+                    <strong>Error:</strong> <span id="error-message">-</span>
+                </div>
+                <div id="dataset-classification" style="display: none; margin-top: 1rem;">
+                    <h4 style="color: #e94560; margin-bottom: 0.5rem;">Dataset Classification</h4>
+                    <div class="result-item">
+                        <strong>Matches A only:</strong> <span id="matches-a-only">-</span>
+                    </div>
+                    <div class="result-item">
+                        <strong>Matches B only:</strong> <span id="matches-b-only">-</span>
+                    </div>
+                    <div class="result-item">
+                        <strong>Matches both:</strong> <span id="matches-both">-</span>
+                    </div>
+                    <div class="result-item">
+                        <strong>Matches neither:</strong> <span id="matches-neither">-</span>
+                    </div>
+                </div>
+            </div>
+            <div class="logs-container" id="logs-container" style="display: none; margin-top: 1.5rem;">
+                <h3>📋 Progress Logs</h3>
+                <div id="logs-list"></div>
+            </div>
+        </div>
+        <div class="right-panel">
+            <div class="code-viewer">
+                <h3>check.py Source Code</h3>
+                <pre id="source-code">Loading...</pre>
+            </div>
+            <div class="button-group" style="margin-top: 1rem;">
+                <button class="refresh-btn" onclick="refreshSource()">Refresh Source</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let currentTaskId = null;
+
+        // Load source code on page load
+        function loadSource() {
+            fetch('/source')
+                .then(res => res.text())
+                .then(code => {
+                    document.getElementById('source-code').textContent = code;
+                    console.log('[Debug] Source code loaded');
+                })
+                .catch(err => {
+                    document.getElementById('source-code').textContent = 'Error loading source: ' + err;
+                    console.error('[Debug] Error loading source:', err);
+                });
+        }
+
+        // Refresh source code
+        function refreshSource() {
+            console.log('[Debug] Refreshing source code...');
+            loadSource();
+        }
+
+        // Submit check task
+        function submitCheck() {
+            const patternA = document.getElementById('pattern_a').value.trim();
+            const patternB = document.getElementById('pattern_b').value.trim();
+            const datasetText = document.getElementById('dataset').value.trim();
+
+            if (!patternA || !patternB) {
+                alert('Please enter both Pattern A and Pattern B');
+                return;
+            }
+
+            let dataset = null;
+            if (datasetText) {
+                dataset = datasetText.split('\\n').map(s => s.trim()).filter(s => s);
+            }
+
+            console.log('[Debug] Submitting check task...');
+            console.log('[Debug] Pattern A:', patternA);
+            console.log('[Debug] Pattern B:', patternB);
+            console.log('[Debug] Dataset:', dataset);
+
+            const payload = { pattern_a: patternA, pattern_b: patternB };
+            if (dataset) {
+                payload.dataset = dataset;
+            }
+
+            fetch('/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            })
+            .then(res => {
+                if (res.status === 409) {
+                    throw new Error('A task is already running. Please wait for it to complete.');
+                }
+                return res.json();
+            })
+            .then(data => {
+                currentTaskId = data.task_id;
+                console.log('[Debug] Task created:', data);
+                showResult(data);
+                document.getElementById('logs-container').style.display = 'block';
+                // Start polling for result and logs
+                pollForResult(data.task_id);
+                pollForLogs(data.task_id);
+            })
+            .catch(err => {
+                console.error('[Debug] Error submitting task:', err);
+                alert('Error: ' + err.message);
+            });
+        }
+
+        // Poll for task result
+        function pollForResult(taskId) {
+            const pollInterval = setInterval(() => {
+                console.log('[Debug] Polling for result...');
+                fetch('/check/' + taskId)
+                    .then(res => res.json())
+                    .then(data => {
+                        console.log('[Debug] Poll result:', data);
+                        showResult(data);
+                        if (data.status === 'completed' || data.status === 'failed') {
+                            clearInterval(pollInterval);
+                            if (window.logsPollInterval) {
+                                clearInterval(window.logsPollInterval);
+                            }
+                            console.log('[Debug] Task', data.status);
+                        }
+                    })
+                    .catch(err => {
+                        console.error('[Debug] Error polling:', err);
+                    });
+            }, 1000);
+        }
+
+        // Poll for task logs
+        function pollForLogs(taskId) {
+            const logsPollInterval = setInterval(() => {
+                fetch('/logs/' + taskId)
+                    .then(res => res.json())
+                    .then(data => {
+                        updateLogs(data.logs);
+                    })
+                    .catch(err => {
+                        console.error('[Debug] Error polling logs:', err);
+                    });
+            }, 500);
+        }
+
+        // Update logs display
+        function updateLogs(logs) {
+            const logsList = document.getElementById('logs-list');
+            if (!logsList) return;
+
+            const currentEntries = logsList.querySelectorAll('.log-entry');
+            const currentMessages = new Set(
+                Array.from(currentEntries).map(e => e.dataset.message)
+            );
+
+            for (const log of logs) {
+                if (!currentMessages.has(log.message)) {
+                    const entry = document.createElement('div');
+                    entry.className = 'log-entry';
+                    entry.dataset.message = log.message;
+                    entry.innerHTML = `<span class="log-timestamp">[${log.timestamp}]</span> ${log.message}`;
+                    logsList.appendChild(entry);
+                    logsList.scrollTop = logsList.scrollHeight;
+                }
+            }
+        }
+        // Refresh result
+        function refreshResult() {
+            if (!currentTaskId) {
+                alert('No task in progress. Submit a check first.');
+                return;
+            }
+            console.log('[Debug] Refreshing result for task:', currentTaskId);
+            fetch('/check/' + currentTaskId)
+                .then(res => res.json())
+                .then(data => {
+                    console.log('[Debug] Refresh result:', data);
+                    showResult(data);
+                    refreshSource();
+                })
+                .catch(err => {
+                    console.error('[Debug] Error refreshing:', err);
+                    alert('Error: ' + err.message);
+                });
+            // Also refresh logs
+            fetch('/logs/' + currentTaskId)
+                .then(res => res.json())
+                .then(data => {
+                    updateLogs(data.logs);
+                })
+                .catch(err => {
+                    console.error('[Debug] Error refreshing logs:', err);
+                });
+        }
+
+        // Display result
+        function showResult(data) {
+            const resultBox = document.getElementById('result-box');
+            resultBox.style.display = 'block';
+
+            document.getElementById('task-id').textContent = data.task_id;
+            const statusSpan = document.getElementById('task-status');
+            statusSpan.textContent = data.status;
+            statusSpan.className = 'status-' + data.status;
+
+            document.getElementById('compatible-item').style.display = 'none';
+            document.getElementById('source-item').style.display = 'none';
+            document.getElementById('error-item').style.display = 'none';
+            document.getElementById('dataset-classification').style.display = 'none';
+
+            if (data.status === 'completed') {
+                document.getElementById('is-compatible').textContent = data.is_compatible;
+                document.getElementById('compatible-item').style.display = 'block';
+
+                if (data.result_source) {
+                    document.getElementById('result-source').textContent = data.result_source;
+                    document.getElementById('source-item').style.display = 'block';
+                }
+
+                if (data.dataset_classification) {
+                    const dc = data.dataset_classification;
+                    document.getElementById('matches-a-only').textContent = dc.matches_a_only.join(', ') || '-';
+                    document.getElementById('matches-b-only').textContent = dc.matches_b_only.join(', ') || '-';
+                    document.getElementById('matches-both').textContent = dc.matches_both.join(', ') || '-';
+                    document.getElementById('matches-neither').textContent = dc.matches_neither.join(', ') || '-';
+                    document.getElementById('dataset-classification').style.display = 'block';
+                }
+            } else if (data.status === 'failed') {
+                document.getElementById('error-message').textContent = data.error;
+                document.getElementById('error-item').style.display = 'block';
+            }
+        }
+
+        // Initialize
+        window.addEventListener('DOMContentLoaded', loadSource);
+    </script>
+</body>
+</html>
+"""
 
 
 def main():
