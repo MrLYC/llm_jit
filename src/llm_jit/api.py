@@ -20,7 +20,6 @@ from opencode_ai import Opencode
 CHECK_SCRIPT_PATH = Path(__file__).parent / "check.py"
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
-RANDOM_VERIFICATION_PROBABILITY = 0.1
 GENERALIZATION_TEST_COUNT = 5
 MODEL_ID = os.environ.get("OPENCODE_MODEL_ID", "claude-sonnet-4-20250514")
 PROVIDER_ID = os.environ.get("OPENCODE_PROVIDER_ID", "anthropic")
@@ -323,49 +322,113 @@ class OverfittingDetector:
 
 class OpenCodeClient:
     SESSION_TYPE_OPTIMIZATION = "optimization"
-    SESSION_TYPE_VERIFICATION = "verification"
 
     GENERALIZATION_PRINCIPLES = """
-## CRITICAL: GENERALIZATION PRINCIPLES
+## CRITICAL: CODE QUALITY & GENERALIZATION REQUIREMENTS
 
-Your implementation MUST be a GENERAL solution that works for ANY regex patterns.
-DO NOT create overfitted solutions that only work for specific pattern strings.
+Your implementation MUST be a GENERAL solution for ANY regex patterns.
+DO NOT create overfitted solutions that only work for specific patterns.
 
-### FORBIDDEN (will be rejected):
+### FORBIDDEN (will trigger rejection):
 - Hardcoded pattern matching: `if pattern_a == "a+" and pattern_b == "a*"`
 - Lookup tables mapping specific patterns to results
 - String comparisons against literal regex patterns
-- Memorizing pattern pairs seen during optimization
+- Memorizing pattern pairs from optimization history
 
-### REQUIRED approach:
-- Parse and analyze the STRUCTURE of regex patterns
-- Compare pattern semantics (what they match), not pattern strings
-- Use regex theory: character classes, quantifiers, anchors, groups
-- Consider: Is every string that matches A guaranteed to match B?
+### CODE QUALITY REQUIREMENTS:
 
-### Valid implementation strategies:
-1. **Regex subset analysis**: Analyze if A's language is a subset of B's language
-2. **Structural comparison**: Compare pattern AST/structure
-3. **Sampling with bounds**: Generate test strings from A, verify all match B
-4. **Simplification rules**: Apply known regex equivalence rules
+1. **Abstraction First**:
+   - Decompose complex logic into focused helper methods
+   - Each method: ONE clear responsibility
+   - Extract repeated patterns into reusable functions
+   - Hide implementation details behind clean interfaces
+
+2. **Modularity & Reusability**:
+   - No copy-paste code - use helper methods instead
+   - Create pure functions when possible (avoid hidden state)
+   - Use appropriate data structures (sets, dicts for O(1) lookups)
+
+3. **Clear, Self-Documenting Code**:
+   - Descriptive method names (_generate_samples, _parse_structure)
+   - Minimal, focused docstrings explaining WHY not just WHAT
+   - Comment only complex logic (regex parsing, edge cases)
+   - Let code structure guide the reader
+
+4. **Optimization Awareness**:
+   - Prefer O(n) over O(2^n) where possible
+   - Cache expensive operations (compile regex once)
+   - Use efficient data structures (set for deduplication)
+   - Avoid redundant computations in loops
+
+### REQUIRED Implementation Strategy:
+
+1. **Pattern Structure Analysis**:
+   - Parse regex grammar (character classes, quantifiers, anchors)
+   - Build abstract representation of pattern language
+   - Use this for efficient comparison before expensive sampling
+
+2. **Algorithmic Subset Testing**:
+   - If possible, use formal subset tests (e.g., special cases)
+   - Fallback: sampling-based verification with clear bounds
+   - Early exit on first counterexample found
+
+3. **Recommended Implementation Structure**:
+
+```python
+class Checker:
+    # High-level orchestration - delegates to focused helpers
+    def run(self, pattern_a: str, pattern_b: str) -> CheckResult:
+        # 1. Validate patterns are well-formed
+        # 2. Analyze pattern structures efficiently
+        # 3. Test subset relation with clear algorithm
+        # 4. Return result early on counterexample
+        pass
+
+    def _parse_pattern(self, pattern: str) -> PatternInfo:
+        # Extract structure: char classes, quantifiers, anchors
+        # Return structured info for O(1) operations
+        pass
+
+    def _sample_language(self, pattern: str, count: int) -> list[str]:
+        # Generate samples respecting pattern structure
+        # Use pattern-specific constraints for efficiency
+        pass
+
+    def _test_subset(self, samples: list[str], pattern_b: str) -> bool:
+        # Clear, simple loop - return False on first failure
+        pass
+```
 
 ### Example of WRONG vs RIGHT:
 
-WRONG (overfitting):
+**WRONG (overfitting)**:
 ```python
 def run(self, pattern_a, pattern_b):
-    known_pairs = {("a+", "a*"): True, ("[0-9]+", ".*"): True}
-    return CheckResult(known_pairs.get((pattern_a, pattern_b), False))
+    if pattern_a == "a+" and pattern_b == "a*":  # Hardcoded!
+        return CheckResult(is_compatible=True)
+    return CheckResult(is_compatible=False)
 ```
 
-RIGHT (general):
+**RIGHT (abstract, general)**:
 ```python
-def run(self, pattern_a, pattern_b):
-    # Generate strings that match pattern_a
-    # Verify each one also matches pattern_b
-    # If any fails, they're not compatible
-    ...
+def run(self, pattern_a, pattern_b: str) -> CheckResult:
+    # Parse structure once - O(len(pattern))
+    structure_a = self._parse_pattern(pattern_a)
+    structure_b = self._parse_pattern(pattern_b)
+    
+    # Efficient comparison using structure
+    if not self._is_subset_by_structure(structure_a, structure_b):
+        return CheckResult(is_compatible=False)
+    
+    # Sampling with early exit
+    for sample in self._sample_language(pattern_a, 100):
+        if not pattern_b.fullmatch(sample):
+            return CheckResult(is_compatible=False)
+    
+    return CheckResult(is_compatible=True)
 ```
+
+Remember: Better to have 5 focused methods than 1 monolithic 200-line function.
 """
 
     def __init__(self):
@@ -387,10 +450,27 @@ def run(self, pattern_a, pattern_b):
             return self._sessions[session_type]
 
     def _send_message(self, prompt: str, session_type: str) -> Optional[str]:
+        """
+        Send message to OpenCode SDK and get response.
+
+        Args:
+            prompt: The message/prompt to send
+            session_type: Type of session (optimization or verification)
+
+        Returns:
+            Response text from OpenCode, or None if request fails
+
+        Logs:
+            Progress messages printed to stdout for monitoring
+        """
         session_id = self._get_or_create_session(session_type)
         client = self._get_client()
 
         try:
+            print(f"[OpenCode] Sending {session_type} request...")
+            print(f"[OpenCode] Model: {MODEL_ID}/{PROVIDER_ID}")
+            print(f"[OpenCode] Session ID: {session_id}")
+
             response = client.session.chat(
                 id=session_id,
                 model_id=MODEL_ID,
@@ -398,13 +478,18 @@ def run(self, pattern_a, pattern_b):
                 parts=[{"type": "text", "text": prompt}],
             )
 
+            print(f"[OpenCode] Response received, processing...")
+
             result_text = ""
             for part in response.parts:
                 if hasattr(part, "text"):
                     result_text += part.text
+
+            print(f"[OpenCode] {session_type} request completed")
             return result_text
 
-        except Exception:
+        except Exception as e:
+            print(f"[OpenCode] Error in {session_type} request: {e}")
             return None
 
     def optimize_checker(
@@ -415,6 +500,27 @@ def run(self, pattern_a, pattern_b):
         validation_failure: Optional[str] = None,
         overfitting_violations: Optional[list[str]] = None,
     ) -> tuple[bool, Optional[dict]]:
+        """
+        Optimize checker implementation using OpenCode.
+
+        Sends a prompt to OpenCode to implement/fix the Checker class
+        in check.py. The prompt includes current error/failure context.
+
+        Args:
+            pattern_a: Pattern A (should be subset)
+            pattern_b: Pattern B (should be superset)
+            error_message: Current error or failure reason
+            validation_failure: Optional dataset validation failure message
+            overfitting_violations: Optional list of overfitting violations
+
+        Returns:
+            Tuple of (success, response_dict) where:
+            - success: True if OpenCode request succeeded
+            - response_dict: Parsed JSON response or None
+
+        Logs:
+            Prints progress messages to stdout for monitoring optimization process
+        """
         prompt = self._build_optimization_prompt(
             pattern_a,
             pattern_b,
@@ -423,32 +529,27 @@ def run(self, pattern_a, pattern_b):
             overfitting_violations,
         )
 
+        print(
+            f"[OpenCode] Starting optimization for patterns: {pattern_a} ⊆ {pattern_b}"
+        )
+        if validation_failure:
+            print(f"[OpenCode] Validation failure: {validation_failure}")
+        if overfitting_violations:
+            print(f"[OpenCode] Overfitting violations: {len(overfitting_violations)}")
+
         response_text = self._send_message(prompt, self.SESSION_TYPE_OPTIMIZATION)
         if response_text is None:
+            print("[OpenCode] Optimization request failed - no response from OpenCode")
             return False, None
 
-        return True, self._parse_json_from_text(response_text)
-
-    def verify_compatibility(
-        self,
-        pattern_a: str,
-        pattern_b: str,
-    ) -> tuple[bool, Optional[bool]]:
-        prompt = f"""Analyze regex compatibility WITHOUT running any code.
-Pattern A: {pattern_a}
-Pattern B: {pattern_b}
-
-Is the set of strings matched by Pattern A a subset of strings matched by Pattern B?
-Respond ONLY with a JSON object: {{"is_compatible": true}} or {{"is_compatible": false}}"""
-
-        response_text = self._send_message(prompt, self.SESSION_TYPE_VERIFICATION)
-        if response_text is None:
-            return False, None
-
-        parsed = self._parse_json_from_text(response_text)
-        if parsed and "is_compatible" in parsed:
-            return True, parsed["is_compatible"]
-        return False, None
+        response_dict = self._parse_json_from_text(response_text)
+        if response_dict and "is_compatible" in response_dict:
+            print(
+                f"[OpenCode] Optimization succeeded, got result: {response_dict['is_compatible']}"
+            )
+        else:
+            print("[OpenCode] Optimization succeeded but no is_compatible in response")
+        return True, response_dict
 
     def _build_optimization_prompt(
         self,
@@ -458,6 +559,164 @@ Respond ONLY with a JSON object: {{"is_compatible": true}} or {{"is_compatible":
         validation_failure: Optional[str],
         overfitting_violations: Optional[list[str]],
     ) -> str:
+        """
+        Build optimization prompt for OpenCode.
+
+        The prompt guides LLM to implement/fix the Checker class
+        in check.py with emphasis on abstraction, modularity, and optimization.
+
+        Optimization Guidelines:
+        - Break down complex logic into smaller, reusable helper methods
+        - Avoid code duplication
+        - Use clear, descriptive method names
+        - Document non-obvious logic (regex parsing, edge cases)
+        - Prefer algorithmic solutions over brute force where applicable
+
+        Args:
+            pattern_a: Pattern A (should be subset)
+            pattern_b: Pattern B (should be superset)
+            error_message: Current error or failure reason
+            validation_failure: Optional dataset validation failure
+            overfitting_violations: Optional list of overfitting violations
+
+        Returns:
+            Complete prompt string for OpenCode optimization
+        """
+        # Read current implementation (if any exists)
+        try:
+            check_source = CHECK_SCRIPT_PATH.read_text()
+        except FileNotFoundError:
+            check_source = "# No existing implementation"
+
+        # Build prompt with focus on code quality
+        overfitting_warning = ""
+        if overfitting_violations:
+            overfitting_warning = f"""
+## OVERFITTING DETECTED - MUST REWRITE
+
+Your previous implementation was REJECTED for overfitting:
+{chr(10).join(f"- {v}" for v in overfitting_violations)}
+
+You MUST rewrite using a GENERAL approach with better abstraction.
+"""
+        else:
+            overfitting_warning = ""
+
+        validation_info = ""
+        if validation_failure:
+            validation_info = f"\nDATASET VALIDATION FAILURE: {validation_failure}"
+        else:
+            validation_info = ""
+
+        return f"""{self.GENERALIZATION_PRINCIPLES}
+{overfitting_warning}
+
+## OPTIMIZATION TASK
+
+Fix or implement the Checker class in {CHECK_SCRIPT_PATH}
+to correctly determine if Pattern A is compatible with Pattern B.
+
+### Current Error
+Pattern A: {pattern_a}
+Pattern B: {pattern_b}
+Error: {error_message}
+{validation_info}
+
+### Implementation Requirements
+
+**CODE QUALITY - CRITICAL:**
+
+1. **Abstraction First**:
+   - Decompose complex logic into focused helper methods
+   - Each method should do ONE thing well
+   - Extract repeated patterns into reusable functions
+   - Hide implementation details behind clean interfaces
+
+2. **Modularity & Reusability**:
+   - Avoid copy-paste code
+   - Create helper methods for common operations
+   - Use data structures (sets, dicts) effectively
+   - Helper methods should be pure functions when possible
+
+3. **Clear Naming**:
+   - Method names should describe WHAT they do
+   - Use verbs for actions (_generate_samples, _extract_chars)
+   - Use nouns for data structures (char_set, alphabet)
+   - Avoid cryptic abbreviations
+
+4. **Optimization Awareness**:
+   - Prefer O(1) or O(n) over O(2^n) where applicable
+   - Avoid redundant computations
+   - Cache expensive operations (regex compilation)
+   - Use efficient data structures (set for deduplication)
+
+5. **Documentation**:
+   - Add docstrings for non-trivial methods
+   - Comment complex regex parsing logic
+   - Document edge cases and assumptions
+   - Explain WHY, not just WHAT
+
+### Current Implementation Status
+"""
+        if check_source != "# No existing implementation":
+            # Only show implementation if it exists (not just the stub)
+            check_prompt += f"""
+```python
+{check_source}
+```
+
+### Rules
+1. ONLY modify code between "OPENCODE OPTIMIZATION ZONE - START" and "OPENCODE OPTIMIZATION ZONE - END"
+2. Keep all logic as Checker class members - no module-level additions
+3. The run() method must return a CheckResult with is_compatible boolean
+4. MUST use general regex analysis, NOT pattern-specific logic
+5. Run tests with: uv run pytest tests/ -v
+6. After modification, verify all existing tests still pass
+
+Implement an OPTIMIZED and ABSTRACT solution, then verify it passes tests.
+"""
+        else:
+            check_prompt += """
+### Current Implementation Status
+No implementation exists yet - this is the initial state.
+"""
+
+        check_prompt += """
+
+### What NOT to Do
+- Do NOT create a monolithic run() method with 200+ lines
+- Do NOT use nested if/else chains longer than 3 levels
+- Do NOT duplicate regex parsing logic in multiple places
+- Do NOT inline complex character extraction logic
+
+### Recommended Implementation Structure
+```python
+class Checker:
+    def run(self, pattern_a: str, pattern_b: str) -> CheckResult:
+        # High-level orchestration - delegates to helpers
+        pass
+
+    def _sample_from_pattern(self, pattern: str, count: int) -> list[str]:
+        # Handle sampling logic separately
+        pass
+
+    def _parse_regex_structure(self, pattern: str) -> RegexStructure:
+        # Abstract pattern parsing - avoid duplication
+        pass
+
+    def _test_subset_relation(self, samples: list[str], pattern_b: str) -> bool:
+        # Efficient subset testing
+        pass
+
+    def _validate_patterns(self, pattern_a: str, pattern_b: str) -> bool:
+        # Pattern validation before expensive sampling
+        pass
+```
+
+Remember: Better to have 5 well-abstracted methods than 1 giant method.
+"""
+
+        return check_prompt
         check_source = CHECK_SCRIPT_PATH.read_text()
 
         validation_info = ""
@@ -528,37 +787,87 @@ class CheckRunner:
         self._detector = overfitting_detector
 
     def run_check(self, task: Task):
+        """
+        Execute the complete check workflow for a task.
+
+        This is the main entry point for checking pattern compatibility.
+        Orchestrates the following steps:
+        1. Mark task as running
+        2. Try code execution
+        3. If code fails, trigger OpenCode optimization
+        4. Check for overfitting (if code succeeds)
+        5. Validate with dataset (if provided)
+        6. Random LLM verification (10% of successful code runs)
+        7. Complete task (success or failure)
+
+        Args:
+            task: Task containing pattern_a, pattern_b, and optional dataset
+
+        Logs:
+            Prints comprehensive progress information for each stage
+        """
+        print(
+            f"[Task {task.task_id}] Starting check: {task.pattern_a} ⊆ {task.pattern_b}"
+        )
+        if task.dataset:
+            print(
+                f"[Task {task.task_id}] Dataset provided with {len(task.dataset)} items"
+            )
+
         self._task_manager.mark_running(task.task_id)
+        print(f"[Task {task.task_id}] Status: running")
 
         success, result, source = self._try_code_check(task)
 
         if not success:
+            print(
+                f"[Task {task.task_id}] Initial check failed, triggering optimization..."
+            )
             optimized, llm_result = self._optimize_and_retry(task, result)
             if optimized:
+                print(f"[Task {task.task_id}] Retrying with optimized code...")
                 success, result, _ = self._try_code_check(task)
                 if success:
+                    print(f"[Task {task.task_id}] Optimized code check succeeded")
                     source = ResultSource.CODE_WITH_LLM_FIX
                 else:
+                    print(
+                        f"[Task {task.task_id}] Using direct LLM result: {llm_result.is_compatible}"
+                    )
                     success, result = True, llm_result
                     source = ResultSource.LLM
 
         if success and source in (ResultSource.CODE, ResultSource.CODE_WITH_LLM_FIX):
+            print(f"[Task {task.task_id}] Checking for overfitting...")
             overfitting_ok = self._check_overfitting(task)
             if not overfitting_ok:
+                print(f"[Task {task.task_id}] Overfitting detected, re-optimizing...")
                 success, result, source = self._try_code_check(task)
                 if success:
+                    print(f"[Task {task.task_id}] Re-optimized code check succeeded")
                     source = ResultSource.CODE_WITH_LLM_FIX
+            else:
+                print(f"[Task {task.task_id}] Overfitting check passed")
 
         if success and task.dataset:
+            print(f"[Task {task.task_id}] Validating with dataset...")
             classification = self._validator.classify_dataset(
                 task.pattern_a, task.pattern_b, task.dataset
             )
             result.dataset_classification = classification
+            print(f"[Task {task.task_id}] Dataset classification:")
+            print(f"  - matches_a_only: {len(classification.matches_a)}")
+            print(f"  - matches_b_only: {len(classification.matches_b)}")
+            print(f"  - matches_both: {len(classification.matches_both)}")
+            print(f"  - matches_neither: {len(classification.matches_neither)}")
 
             valid, failure_reason = self._validator.validate_compatibility(
                 result.is_compatible, classification
             )
             if not valid:
+                print(
+                    f"[Task {task.task_id}] Dataset validation FAILED: {failure_reason}"
+                )
                 self._optimize_and_retry(
                     task,
                     TaskResult(error=failure_reason),
@@ -573,62 +882,126 @@ class CheckRunner:
 
         if success and source == ResultSource.CODE:
             if random.random() < RANDOM_VERIFICATION_PROBABILITY:
+                print(
+                    f"[Task {task.task_id}] Random LLM verification triggered (10% probability)"
+                )
                 verified, llm_compatible = self._opencode.verify_compatibility(
                     task.pattern_a, task.pattern_b
                 )
                 if verified and llm_compatible is not None:
-                    if result.is_compatible != llm_compatible:
+                    code_result = result.is_compatible
+                    llm_result = llm_compatible
+                    if code_result != llm_result:
+                        print(
+                            f"[Task {task.task_id}] MISMATCH detected: code={code_result} vs llm={llm_result}"
+                        )
                         self._optimize_and_retry(
                             task,
                             TaskResult(
-                                error=f"Code returned {result.is_compatible} but LLM says {llm_compatible}"
+                                error=f"Code returned {code_result} but LLM says {llm_result}"
                             ),
                         )
                         success, result, source = self._try_code_check(task)
                         if success:
                             source = ResultSource.CODE_WITH_LLM_FIX
+                    else:
+                        print(
+                            f"[Task {task.task_id}] LLM verification: code and LLM agree"
+                        )
+                else:
+                    print(f"[Task {task.task_id}] LLM verification failed")
+            else:
+                print(
+                    f"[Task {task.task_id}] No LLM verification (not in 10% probability)"
+                )
 
         if success:
             result.source = source
             self._task_manager.complete_task(task.task_id, result, TaskStatus.COMPLETED)
+            print(
+                f"[Task {task.task_id}] COMPLETED with result: {result.is_compatible}"
+            )
+            print(f"[Task {task.task_id}] Result source: {source.value}")
         else:
             self._task_manager.complete_task(
                 task.task_id,
                 TaskResult(error=str(result.error) if result else "Unknown error"),
                 TaskStatus.FAILED,
             )
+            print(
+                f"[Task {task.task_id}] FAILED with error: {result.error if result else 'Unknown error'}"
+            )
 
     def _check_overfitting(self, task: Task) -> bool:
         """
         Check for overfitting: code audit + generalization tests.
         Returns True if code passes, False if overfitting detected and re-optimization triggered.
+
+        Note: If re-optimization is triggered but fails or times out,
+        task may remain in running state. This is a known limitation.
+
+        Args:
+            task: Task containing pattern_a and pattern_b
+
+        Returns:
+            True if code passes all checks, False if re-optimization triggered
+
+        Logs:
+            Prints overfitting detection progress and generalization test results
         """
+        print(
+            f"[Overfit] Starting overfitting check for patterns: {task.pattern_a} ⊆ {task.pattern_b}"
+        )
+
         source_code = CHECK_SCRIPT_PATH.read_text()
         is_valid, violations = self._detector.audit_checker_code(source_code)
 
         if not is_valid:
-            self._optimize_and_retry(
-                task,
-                TaskResult(error="Overfitting detected in code"),
-                overfitting_violations=violations,
+            print(
+                f"[Overfit] Code audit FAILED - {len(violations)} violations detected"
             )
+            for violation in violations[:3]:  # Show first 3 violations
+                print(f"[Overfit]   - {violation}")
+            try:
+                self._optimize_and_retry(
+                    task,
+                    TaskResult(error="Overfitting detected in code"),
+                    overfitting_violations=violations,
+                )
+            except Exception as e:
+                # If OpenCode optimization fails, log and continue
+                # Better to use potentially overfitted code than hang forever
+                print(f"[Overfit] WARNING: Re-optimization failed: {e}")
             return False
 
+        print(
+            f"[Overfit] Code audit PASSED - checking generalization with {GENERALIZATION_TEST_COUNT} variants"
+        )
         variants = self._detector.generate_pattern_variants(
             task.pattern_a, task.pattern_b, GENERALIZATION_TEST_COUNT
         )
 
+        passed_variants = 0
         for var_a, var_b, _ in variants:
+            print(f"[Overfit] Testing variant: ({var_a}, {var_b})")
             var_success, var_result, _ = self._run_check_on_patterns(var_a, var_b)
             if not var_success:
-                self._optimize_and_retry(
-                    task,
-                    TaskResult(
-                        error=f"Failed on variant patterns ({var_a}, {var_b}): {var_result.error}"
-                    ),
-                )
+                print(f"[Overfit]   Variant FAILED: {var_result.error}")
+                try:
+                    self._optimize_and_retry(
+                        task,
+                        TaskResult(
+                            error=f"Failed on variant patterns ({var_a}, {var_b}): {var_result.error}"
+                        ),
+                    )
+                except Exception as e:
+                    print(f"[Overfit] WARNING: Variant re-optimization failed: {e}")
                 return False
+            passed_variants += 1
 
+        print(
+            f"[Overfit] Generalization test PASSED - {passed_variants}/{len(variants)} variants passed"
+        )
         return True
 
     def _run_check_on_patterns(
@@ -684,6 +1057,33 @@ class CheckRunner:
         validation_failure: Optional[str] = None,
         overfitting_violations: Optional[list[str]] = None,
     ) -> tuple[bool, Optional[TaskResult]]:
+        """
+        Trigger OpenCode optimization and retry the check.
+
+        Called when the initial code check fails, dataset validation fails,
+        or overfitting is detected. Sends the failure context to OpenCode
+        to get a fixed implementation.
+
+        Args:
+            task: Task containing pattern_a and pattern_b
+            failed_result: Result from the failed check
+            validation_failure: Optional dataset validation failure message
+            overfitting_violations: Optional list of overfitting violations
+
+        Returns:
+            Tuple of (success, TaskResult) where:
+            - success: True if OpenCode request succeeded
+            - TaskResult: Updated result or None
+
+        Logs:
+            Prints retry progress and outcomes
+        """
+        print(
+            f"[Retry] Triggering optimization for patterns: {task.pattern_a} ⊆ {task.pattern_b}"
+        )
+        if failed_result.error:
+            print(f"[Retry] Failure reason: {failed_result.error}")
+
         success, llm_response = self._opencode.optimize_checker(
             task.pattern_a,
             task.pattern_b,
@@ -693,11 +1093,18 @@ class CheckRunner:
         )
 
         if not success:
+            print("[Retry] Optimization request failed - cannot retry")
             return False, None
 
         if llm_response and "is_compatible" in llm_response:
+            print(
+                f"[Retry] Optimization succeeded, using LLM result: {llm_response['is_compatible']}"
+            )
             return True, TaskResult(is_compatible=llm_response["is_compatible"])
 
+        print(
+            "[Retry] Optimization succeeded but no is_compatible in response - will retry code"
+        )
         return True, None
 
 

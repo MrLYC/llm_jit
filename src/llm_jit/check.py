@@ -4,7 +4,6 @@ import json
 import sys
 from dataclasses import dataclass
 
-
 # ============================================================================
 # OPENCODE OPTIMIZATION ZONE - START
 # OpenCode may only modify code WITHIN this zone (the Checker class).
@@ -22,28 +21,40 @@ class Checker:
     """
     Regex compatibility checker.
 
-    Compatibility: Pattern A is compatible with Pattern B if and only if
-    the set of strings matched by A is a subset of strings matched by B.
+    Purpose:
+        Determine if pattern A is compatible with pattern B, where compatibility means
+        every string matched by A is also matched by B (A ⊆ B).
 
-    This class will be optimized by OpenCode at runtime.
+    Implementation:
+        This class will be optimized by OpenCode at runtime.
+        Initially raises NotImplementedError to trigger the self-optimization flow.
+
+    Usage:
+        checker = Checker()
+        result = checker.run("a+", "a*")
+        # result.is_compatible will be True
     """
 
     def run(self, pattern_a: str, pattern_b: str) -> CheckResult:
         """
         Check if pattern_a is compatible with pattern_b.
 
+        This method is initially unimplemented and will raise NotImplementedError.
+        OpenCode will implement this method at runtime when the first check fails.
+
         Args:
             pattern_a: The regex pattern that should be a subset
             pattern_b: The regex pattern that should be a superset
 
         Returns:
-            CheckResult with compatibility status (is_compatible=True if A ⊆ B)
+            CheckResult with is_compatible boolean indicating if A ⊆ B
 
         Raises:
-            NotImplementedError: Default implementation - OpenCode will provide actual logic
+            NotImplementedError: Until OpenCode implements this method
         """
         raise NotImplementedError(
-            "Checker.run() is not implemented. OpenCode will optimize this method."
+            "Checker.run() is not implemented yet. "
+            "OpenCode will implement this method at runtime."
         )
 
 
