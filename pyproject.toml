@@ -1,0 +1,28 @@
+[project]
+name = "llm-jit"
+version = "0.1.0"
+description = "Self-optimizing regex compatibility checker with LLM-powered code generation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "flask>=3.1.2",
+    "opencode-ai>=0.1.0a36",
+    "pytest>=9.0.2",
+]
+
+[project.scripts]
+llm-jit-api = "llm_jit.api:main"
+llm-jit-check = "llm_jit.check:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.13",
+]
