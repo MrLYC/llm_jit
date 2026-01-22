@@ -880,41 +880,6 @@ class CheckRunner:
                         task.pattern_a, task.pattern_b, task.dataset
                     )
 
-        if success and source == ResultSource.CODE:
-            if random.random() < RANDOM_VERIFICATION_PROBABILITY:
-                print(
-                    f"[Task {task.task_id}] Random LLM verification triggered (10% probability)"
-                )
-                verified, llm_compatible = self._opencode.verify_compatibility(
-                    task.pattern_a, task.pattern_b
-                )
-                if verified and llm_compatible is not None:
-                    code_result = result.is_compatible
-                    llm_result = llm_compatible
-                    if code_result != llm_result:
-                        print(
-                            f"[Task {task.task_id}] MISMATCH detected: code={code_result} vs llm={llm_result}"
-                        )
-                        self._optimize_and_retry(
-                            task,
-                            TaskResult(
-                                error=f"Code returned {code_result} but LLM says {llm_result}"
-                            ),
-                        )
-                        success, result, source = self._try_code_check(task)
-                        if success:
-                            source = ResultSource.CODE_WITH_LLM_FIX
-                    else:
-                        print(
-                            f"[Task {task.task_id}] LLM verification: code and LLM agree"
-                        )
-                else:
-                    print(f"[Task {task.task_id}] LLM verification failed")
-            else:
-                print(
-                    f"[Task {task.task_id}] No LLM verification (not in 10% probability)"
-                )
-
         if success:
             result.source = source
             self._task_manager.complete_task(task.task_id, result, TaskStatus.COMPLETED)
